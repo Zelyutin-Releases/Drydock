@@ -1,0 +1,133 @@
+# Workflow «Релиз» ПУБЛИЧНОГО репозитория релизов Zelyutin-Releases/Drydock (исходник — scripts/releases-repo/ в
+# приватном репозитории кода, выкладывает его `node scripts/releases-repo/push.ts`). Живет там, а не в коде: одобрение
+# по кнопке (required reviewers) и минуты Actions, в том числе маковские, бесплатны только в публичных репозиториях.
+# Как устроено и почему — docs/releases.md. Коротко:
+#   source  — какой коммит кода и какой номер версии выходят (секрет CODE_READ_TOKEN репозитория: только чтение кода);
+#   build   — сборки Windows и мака параллельно, из того же коммита, без ключа и без права записи;
+#   publish — окружение release, ждет «Approve» пользователя: подписывает сборки ключом, коммитит версию с тегом
+#             в приватный код (CODE_TOKEN: чтение и запись) и выкладывает релиз.
+# Одобрение одно и приходит, когда обе сборки уже готовы. Логи публичные: здесь ничего не печатает код или секреты.
+name: Релиз
+run-name: Релиз ${{ inputs.version || 'без номера' }}${{ (inputs.minor && ' · новые возможности') || '' }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Какая версия выйдет, например 0.4.1 (сборка остановится, если выйдет другая)
+        required: false
+        type: string
+      notes:
+        description: Что нового (видно всем на странице релиза)
+        required: false
+        type: string
+      minor:
+        description: Новые возможности (0.4.x → 0.5.0), а не только исправления
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: release
+env:
+  CODE_REPO: Zelyutin/drydock
+jobs:
+  source:
+    name: Версия ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0 # теги: занятый номер должен остановить релиз до сборок, а не после одобрения
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 26 }
+      - id: pick
+        env:
+          MINOR: ${{ (inputs.minor && '--minor') || '' }}
+          EXPECT: ${{ inputs.version }}
+        run: |
+          version=$(node scripts/release.ts version $MINOR)
+          if [ -n "$EXPECT" ] && [ "$EXPECT" != "$version" ]; then echo "::error::this run is titled $EXPECT, but the next version is $version"; exit 1; fi
+          if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  build:
+    name: Сборка ${{ matrix.platform }}
+    needs: source
+    strategy:
+      matrix:
+        include:
+          - { platform: win, os: ubuntu-latest }
+          - { platform: mac, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env: { WINEDEBUG: -all }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          persist-credentials: false
+      # Windows собирается на Linux: так дешевле минуты приватного репозитория. electron-builder там нужен Wine —
+      # иконка и версия в .exe и деинсталлятор NSIS. Как в Yana Imagine
+      - name: Wine
+        if: matrix.platform == 'win'
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends wine wine64 wine32:i386 > /dev/null
+          wine --version
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 26, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: node scripts/release.ts build --platform ${{ matrix.platform }} --version ${{ needs.source.outputs.version }}
+      # Артефакты публичного репозитория видны всем: здесь только сборки, которые и так выйдут в релиз
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: drydock-${{ matrix.platform }}
+          path: |
+            apps/desktop/dist/Drydock-*
+            apps/desktop/dist/latest*.yml
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    name: Drydock ${{ needs.source.outputs.version }}
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write # релиз в этом репозитории
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.CODE_TOKEN }}
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 26 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: '${{ runner.temp }}/release' }
+      - name: Sign, tag, publish
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+          MINOR: ${{ (inputs.minor && '--minor') || '' }}
+          EXPECT: ${{ needs.source.outputs.version }}
+        run: |
+          # Коммит версии и тег — от бота: сразу видно, что они автоматические
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$NOTES" ]; then node scripts/release.ts publish --from "$RUNNER_TEMP/release" $MINOR --expect "$EXPECT" --notes="$NOTES"
+          else node scripts/release.ts publish --from "$RUNNER_TEMP/release" $MINOR --expect "$EXPECT"; fi
