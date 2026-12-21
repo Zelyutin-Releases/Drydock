@@ -63,8 +63,7 @@ jobs:
     strategy:
       matrix:
         # Windows — на раннере Windows, без Wine: в публичном репозитории минуты Windows бесплатны, а установка Wine из apt
-        # на Linux зависала без ошибки (релиз 0.6.2, 16.12.2026). Так же собирает drdnt. Пробная сборка в приватном
-        # коде (.github/workflows/installers.yml) остается на Linux с Wine: там минуты Windows дороже
+        # на Linux зависала без ошибки (релиз 0.6.2, 16.12.2026). Так же собирает drdnt
         include:
           - { platform: win, os: windows-latest }
           - { platform: mac, os: macos-latest }
