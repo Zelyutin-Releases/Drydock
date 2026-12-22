@@ -81,6 +81,8 @@ jobs:
         with: { node-version: 26, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+      # Типы: локально их проверяет агент перед push, здесь — чтобы релиз не вышел с непроверенного коммита
+      - run: pnpm typecheck
       # Собранное окно открывается и показывает Холст: юнит-тесты окно не открывают (scripts/smoke.mjs)
       - run: pnpm smoke
       - run: node scripts/release.ts build --platform ${{ matrix.platform }} --version ${{ needs.source.outputs.version }}
