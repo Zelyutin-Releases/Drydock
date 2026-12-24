@@ -1,0 +1,54 @@
+# Workflow «Мак без машины» ПУБЛИЧНОГО репозитория релизов Zelyutin-Releases/Drydock (исходник — scripts/releases-repo/
+# в приватном репозитории кода, выкладывает `node scripts/releases-repo/push.ts`). Запускается сам, когда закончился
+# «Релиз». Windows вышел, а мак не получил машину — перезапускает одну сборку мака из того же запуска (тот же коммит
+# кода), пока не соберется, и запускает «Мак в релиз» (mac.yml). Человеку остается одно одобрение — на собранный мак.
+# Ключа и записи в код у этого workflow нет. Как устроено — docs/releases.md.
+name: Мак без машины
+run-name: Мак без машины · ${{ github.event.workflow_run.display_title }}
+on:
+  workflow_run:
+    workflows: [Релиз]
+    types: [completed]
+permissions:
+  actions: write # перезапуск сборки мака и запуск «Мак в релиз»
+  contents: read
+concurrency: mac-retry-${{ github.event.workflow_run.id }}
+jobs:
+  retry:
+    name: Повтор сборки мака
+    runs-on: ubuntu-latest
+    # Каждая попытка — до 15 минут очереди и около 20 минут сборки
+    timeout-minutes: 240
+    steps:
+      - name: Retry the mac build, then ask to attach it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPTS: 6
+        run: |
+          jobs() { gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs'; }
+          field() { jobs | jq -r --arg name "$1" ".[] | select(.name == \$name) | $2"; }
+          publish=$(jobs | jq -r '.[] | select(.name | startswith("Drydock ")) | "\(.conclusion) \(.name)"')
+          if [ "${publish%% *}" != success ]; then echo "Windows is not out (${publish:-no publish job}): nothing to retry"; exit 0; fi
+          version=${publish#success Drydock }
+          if gh release view "v$version" --repo "$REPO" --json assets --jq '.assets[].name' | grep -qx latest-mac.yml; then echo "mac is already in $version"; exit 0; fi
+          for attempt in $(seq 1 "$ATTEMPTS"); do
+            until [ "$(gh api "repos/$REPO/actions/runs/$RUN" --jq .status)" = completed ]; do sleep 60; done
+            conclusion=$(field "Сборка mac" .conclusion)
+            echo "mac build: $conclusion"
+            [ "$conclusion" = success ] && break
+            # Упали тесты или сборка — повтор не поможет, это ошибка кода
+            if [ "$conclusion" != cancelled ]; then echo "::error::mac build $conclusion: not a runner shortage, see the run"; exit 1; fi
+            if [ "$attempt" = "$ATTEMPTS" ]; then echo "::error::no mac runner after $ATTEMPTS attempts"; exit 1; fi
+            sleep 120
+            gh run rerun "$RUN" --repo "$REPO" --job "$(field "Сборка mac" .id)"
+            sleep 30
+          done
+          # Второй экземпляр этого workflow (после перезапуска) не просит одобрение еще раз
+          if gh run list --repo "$REPO" --workflow mac.yml --json displayTitle,status,conclusion \
+              --jq ".[] | select(.displayTitle == \"Мак в релиз $version\") | select(.status != \"completed\" or .conclusion == \"success\")" | grep -q .; then
+            echo "Мак в релиз $version is already asked"; exit 0
+          fi
+          gh workflow run mac.yml --repo "$REPO" -f version="$version" -f run="$RUN"
+          echo "## Мак $version собран — одобрите «Мак в релиз»" >> "$GITHUB_STEP_SUMMARY"
