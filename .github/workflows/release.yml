@@ -94,6 +94,7 @@ jobs:
           path: |
             apps/desktop/dist/Drydock-*
             apps/desktop/dist/latest*.yml
+            apps/desktop/dist/source.txt
           if-no-files-found: error
           retention-days: 3
   build-mac:
