@@ -3,11 +3,12 @@
 # по кнопке (required reviewers) и минуты Actions, в том числе маковские, бесплатны только в публичных репозиториях.
 # Как устроено и почему — docs/releases.md. Коротко:
 #   source  — какой коммит кода и какой номер версии выходят (секрет CODE_READ_TOKEN репозитория: только чтение кода);
-#   build   — сборки Windows и мака параллельно, из того же коммита, без ключа и без права записи;
-#   publish — окружение release, ждет «Approve» пользователя. Одобрение одно и приходит сразу, сборки идут своим
-#             чередом: после него задача ждет Windows, подписывает его ключом, коммитит версию с тегом в приватный
-#             код (CODE_TOKEN: чтение и запись) и выкладывает релиз, потом ждет мак и добавляет его в тот же релиз.
-#             Очередь на маки у GitHub не держит Windows, а ключ по-прежнему только за одобрением.
+#   build-win, build-mac — сборки параллельно, из того же коммита, без ключа и без права записи;
+#   publish — окружение release, ждет «Approve» пользователя. Запрос приходит, когда готов Windows: человек одобряет
+#             собранное. После одобрения подписывает Windows ключом, коммитит версию с тегом в приватный код
+#             (CODE_TOKEN: чтение и запись) и выкладывает релиз, потом ждет мак и добавляет его в тот же релиз.
+#             Мак без машины не роняет публикацию: его сборку перезапускают одну, без одобрения, а готовый мак
+#             добавляет workflow «Мак в релиз» (mac.yml) — второе одобрение, тоже на собранное.
 # Логи публичные: здесь ничего не печатает код или секреты.
 name: Релиз
 run-name: Релиз ${{ inputs.version || 'без номера' }}${{ (inputs.minor && ' · новые возможности') || '' }}
@@ -59,21 +60,17 @@ jobs:
           if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-  build:
-    name: Сборка ${{ matrix.platform }}
+  # Две задачи, а не матрица: публикация ждет только Windows, а сборку мака без машины перезапускают одну
+  build-win:
+    name: Сборка win
     needs: source
-    strategy:
-      # Упавший мак не отменяет Windows: тот выходит сам
-      fail-fast: false
-      matrix:
-        # Windows — на раннере Windows, без Wine: в публичном репозитории минуты Windows бесплатны, а установка Wine из apt
-        # на Linux зависала без ошибки (релиз 0.6.2, 16.12.2026). Так же собирает drdnt
-        include:
-          - { platform: win, os: windows-latest }
-          - { platform: mac, os: macos-latest }
-    runs-on: ${{ matrix.os }}
+    # Windows — на раннере Windows, без Wine: в публичном репозитории минуты Windows бесплатны, а установка Wine из apt
+    # на Linux зависала без ошибки (релиз 0.6.2, 16.12.2026). Так же собирает drdnt
+    runs-on: windows-latest
     timeout-minutes: 40
-    steps:
+    env: { PLATFORM: win }
+    steps: &build
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ env.CODE_REPO }}
@@ -89,23 +86,30 @@ jobs:
       - run: pnpm typecheck
       # Собранное окно открывается и показывает Холст: юнит-тесты окно не открывают (scripts/smoke.mjs)
       - run: pnpm smoke
-      - run: node scripts/release.ts build --platform ${{ matrix.platform }} --version ${{ needs.source.outputs.version }}
+      - run: node scripts/release.ts build --platform ${{ env.PLATFORM }} --version ${{ needs.source.outputs.version }}
       # Артефакты публичного репозитория видны всем: здесь только сборки, которые и так выйдут в релиз
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: drydock-${{ matrix.platform }}
+          name: drydock-${{ env.PLATFORM }}
           path: |
             apps/desktop/dist/Drydock-*
             apps/desktop/dist/latest*.yml
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
+  build-mac:
+    name: Сборка mac
+    needs: source
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env: { PLATFORM: mac }
+    steps: *build
   publish:
     name: Drydock ${{ needs.source.outputs.version }}
-    needs: source
+    needs: [source, build-win]
     runs-on: ubuntu-latest
     environment: release
-    # Сборки идут параллельно: мак ждет свободную машину, GitHub снимает его без машины примерно за 15 минут
-    timeout-minutes: 120
+    # Мак ждет свободную машину, GitHub снимает его без машины примерно за 15 минут
+    timeout-minutes: 90
     permissions:
       contents: write # релиз в этом репозитории
       actions: read # как идут сборки этого запуска
@@ -118,9 +122,6 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with: { node-version: 26 }
-      - name: Wait for Windows
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: node scripts/release.ts wait --platform win
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { name: drydock-win, path: '${{ runner.temp }}/win' }
       - name: Sign, tag, publish Windows
@@ -136,12 +137,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -n "$NOTES" ]; then node scripts/release.ts publish --from "$RUNNER_TEMP/win" --platform win $MINOR --expect "$EXPECT" --notes="$NOTES"
           else node scripts/release.ts publish --from "$RUNNER_TEMP/win" --platform win $MINOR --expect "$EXPECT"; fi
+      # Мак не собрался — Windows уже вышел, публикация не падает: иначе перезапуск снова просил бы одобрение
       - name: Wait for mac
+        id: mac
+        continue-on-error: true
         env: { GH_TOKEN: '${{ github.token }}' }
         run: node scripts/release.ts wait --platform mac
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - if: steps.mac.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { name: drydock-mac, path: '${{ runner.temp }}/mac' }
       - name: Sign and attach mac
+        if: steps.mac.outcome == 'success'
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           GH_TOKEN: ${{ github.token }}
