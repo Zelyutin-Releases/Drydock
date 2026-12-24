@@ -4,9 +4,11 @@
 # Как устроено и почему — docs/releases.md. Коротко:
 #   source  — какой коммит кода и какой номер версии выходят (секрет CODE_READ_TOKEN репозитория: только чтение кода);
 #   build   — сборки Windows и мака параллельно, из того же коммита, без ключа и без права записи;
-#   publish — окружение release, ждет «Approve» пользователя: подписывает сборки ключом, коммитит версию с тегом
-#             в приватный код (CODE_TOKEN: чтение и запись) и выкладывает релиз.
-# Одобрение одно и приходит, когда обе сборки уже готовы. Логи публичные: здесь ничего не печатает код или секреты.
+#   publish — окружение release, ждет «Approve» пользователя. Одобрение одно и приходит сразу, сборки идут своим
+#             чередом: после него задача ждет Windows, подписывает его ключом, коммитит версию с тегом в приватный
+#             код (CODE_TOKEN: чтение и запись) и выкладывает релиз, потом ждет мак и добавляет его в тот же релиз.
+#             Очередь на маки у GitHub не держит Windows, а ключ по-прежнему только за одобрением.
+# Логи публичные: здесь ничего не печатает код или секреты.
 name: Релиз
 run-name: Релиз ${{ inputs.version || 'без номера' }}${{ (inputs.minor && ' · новые возможности') || '' }}
 on:
@@ -61,6 +63,8 @@ jobs:
     name: Сборка ${{ matrix.platform }}
     needs: source
     strategy:
+      # Упавший мак не отменяет Windows: тот выходит сам
+      fail-fast: false
       matrix:
         # Windows — на раннере Windows, без Wine: в публичном репозитории минуты Windows бесплатны, а установка Wine из apt
         # на Linux зависала без ошибки (релиз 0.6.2, 16.12.2026). Так же собирает drdnt
@@ -97,12 +101,14 @@ jobs:
           retention-days: 1
   publish:
     name: Drydock ${{ needs.source.outputs.version }}
-    needs: [source, build]
+    needs: source
     runs-on: ubuntu-latest
     environment: release
-    timeout-minutes: 15
+    # Сборки идут параллельно: мак ждет свободную машину, GitHub снимает его без машины примерно за 15 минут
+    timeout-minutes: 120
     permissions:
       contents: write # релиз в этом репозитории
+      actions: read # как идут сборки этого запуска
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -112,9 +118,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with: { node-version: 26 }
+      - name: Wait for Windows
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: node scripts/release.ts wait --platform win
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with: { path: '${{ runner.temp }}/release' }
-      - name: Sign, tag, publish
+        with: { name: drydock-win, path: '${{ runner.temp }}/win' }
+      - name: Sign, tag, publish Windows
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           GH_TOKEN: ${{ github.token }}
@@ -125,5 +134,16 @@ jobs:
           # Коммит версии и тег — от бота: сразу видно, что они автоматические
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$NOTES" ]; then node scripts/release.ts publish --from "$RUNNER_TEMP/release" $MINOR --expect "$EXPECT" --notes="$NOTES"
-          else node scripts/release.ts publish --from "$RUNNER_TEMP/release" $MINOR --expect "$EXPECT"; fi
+          if [ -n "$NOTES" ]; then node scripts/release.ts publish --from "$RUNNER_TEMP/win" --platform win $MINOR --expect "$EXPECT" --notes="$NOTES"
+          else node scripts/release.ts publish --from "$RUNNER_TEMP/win" --platform win $MINOR --expect "$EXPECT"; fi
+      - name: Wait for mac
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: node scripts/release.ts wait --platform mac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: drydock-mac, path: '${{ runner.temp }}/mac' }
+      - name: Sign and attach mac
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECT: ${{ needs.source.outputs.version }}
+        run: node scripts/release.ts attach --from "$RUNNER_TEMP/mac" --platform mac --expect "$EXPECT"
