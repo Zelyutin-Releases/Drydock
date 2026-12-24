@@ -1,0 +1,53 @@
+# Workflow «Мак в релиз» ПУБЛИЧНОГО репозитория релизов Zelyutin-Releases/Drydock (исходник — scripts/releases-repo/ в
+# приватном репозитории кода, выкладывает `node scripts/releases-repo/push.ts`). Когда в «Релизе» мак не получил машину,
+# Windows выходит без него, а сборку мака перезапускают одну (`gh run rerun <id> --job <id задачи>`), без одобрения.
+# Собрался — этот workflow берет мак из того запуска, подписывает и добавляет в вышедший релиз. Окружение release
+# ждет «Approve»: человек одобряет уже собранное. Как устроено — docs/releases.md.
+name: Мак в релиз
+run-name: Мак в релиз ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Вышедшая версия, например 0.7.7
+        required: true
+        type: string
+      run:
+        description: Номер запуска «Релиз», где собрался мак
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency: release
+env:
+  CODE_REPO: Zelyutin/drydock
+jobs:
+  attach:
+    name: Мак в Drydock ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write # релиз в этом репозитории
+      actions: read # сборка мака из запуска «Релиз»
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: v${{ inputs.version }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 26 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: drydock-mac
+          path: ${{ runner.temp }}/mac
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+      - name: Sign and attach mac
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECT: ${{ inputs.version }}
+        run: node scripts/release.ts attach --from "$RUNNER_TEMP/mac" --platform mac --expect "$EXPECT"
